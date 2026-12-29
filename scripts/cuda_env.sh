@@ -71,11 +71,35 @@ cuda_env_setup() {
         _add_include "$libs/include"
     fi
 
+    # cudnn-frontend needs nvrtc.h. Link just that file: the directories that carry a copy
+    # (e.g. inside tensorflow) hold a whole set of headers that must not shadow the toolkit
+    if [ -n "$pip" ] && ! _has_header nvrtc.h; then
+        d=$(find "${pip%/nvidia}" -name nvrtc.h -not -path '*/cu13/*' 2>/dev/null | head -n 1)
+        if [ -n "$d" ]; then
+            mkdir -p "$libs/include"
+            ln -sf "$d" "$libs/include/nvrtc.h"
+            echo "cuda_env: nvrtc.h from $d"
+            _has_header nvrtc.h || _add_include "$libs/include"
+        else
+            echo "cuda_env: MISSING header nvrtc.h (needed for USE_CUDNN=1)"
+        fi
+    fi
+
     # NVML ships with the driver
     if ! _has_lib nvidia-ml; then
         d=$(ldconfig -p 2>/dev/null | awk '/libnvidia-ml\.so\.1/ { print $NF; exit }')
         if [ -n "$d" ]; then _link_lib nvidia-ml "$d"; fi
     fi
+
+    # libraries linked through $libs by an earlier run also need their directory at run time
+    for n in cublas cublasLt cudnn; do
+        [ -L "$libs/lib$n.so" ] || continue
+        d=$(dirname "$(readlink "$libs/lib$n.so")")
+        case ":${LD_LIBRARY_PATH:-}:" in
+            *":$d:"*) ;;
+            *) export LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+        esac
+    done
 
     # report everything that is still missing in one go
     for h in cublas_v2.h cublasLt.h nvtx3/nvToolsExt.h nvtx3/nvToolsExtCudaRt.h cuda_profiler_api.h \

@@ -215,13 +215,15 @@ run_profile() {
     local log="$OUT/profile_$name.txt"
 
     # profile_gpt2cu.py hard-codes USE_CUDNN=1 and may call sudo, so run a patched copy:
-    # force a rebuild with the requested setting and never ask for a sudo password
+    # force a rebuild with the requested setting, never ask for a sudo password, and do not
+    # try to lock the GPU clocks, which is not allowed on a MIG slice
     sed -e 's/\["make", "profile_gpt2cu"/["make", "-B", "profile_gpt2cu"/' \
         -e "s/\"USE_CUDNN=1\"\])/\"USE_CUDNN=$cudnn\"])/" \
         -e 's/options = subprocess.check_output(\["modprobe".*/options = "NVreg_RestrictProfilingToAdminUsers=0"/' \
+        -e 's/cmd = \[NCU, "--set", "full",/cmd = [NCU, "--clock-control", "none", "--set", "full",/' \
         profile_gpt2cu.py > "$script"
     if ! grep -q "\"USE_CUDNN=$cudnn\"" "$script" || ! grep -q '"make", "-B"' "$script" ||
-       grep -q '"modprobe"' "$script"; then
+       grep -q '"modprobe"' "$script" || ! grep -q '"--clock-control", "none"' "$script"; then
         note "profile $name: could not patch profile_gpt2cu.py"
         return
     fi
