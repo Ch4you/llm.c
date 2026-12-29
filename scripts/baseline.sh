@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Measure GPT-2 124M training performance so changes can be compared against it.
+#
+#   ./scripts/baseline.sh [all|train|profile|kernel]
+#
+#   train    end-to-end step time: BF16, BF16 + cuDNN, FP32
+#   profile  per-kernel breakdown with ncu (nsys if ncu fails): BF16, BF16 + cuDNN
+#   kernel   standalone attention forward benchmark, versions 2, 4, 5
+#
+# Environment overrides:
+#   LABEL=baseline              name of the result directory prefix
+#   STEPS=100                   training steps per configuration
+#   WARMUP=10                   steps dropped before taking the median
+#   GPU_COMPUTE_CAPABILITY=90   passed to both Makefiles
+#
+# Results go to results/<LABEL>_<timestamp>/.
+
+set -u -o pipefail
+
+STAGE=${1:-all}
+case "$STAGE" in
+    all|train|profile|kernel) ;;
+    *) echo "usage: $0 [all|train|profile|kernel]" >&2; exit 2 ;;
+esac
+
+LABEL=${LABEL:-baseline}
+STEPS=${STEPS:-100}
+WARMUP=${WARMUP:-10}
+export GPU_COMPUTE_CAPABILITY=${GPU_COMPUTE_CAPABILITY:-90}
+
+cd "$(dirname "$0")/.." || exit 1
+ROOT=$(pwd)
+
+for tool in nvcc nvidia-smi make python3; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool not found on PATH" >&2; exit 1; }
+done
+
+OUT="$ROOT/results/${LABEL}_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$OUT" || exit 1
+# keep the large profiler reports out of git, the text files can be committed
+printf '*.ncu-rep\n*.nsys-rep\n*.qdstrm\n*.sqlite\n' > "$ROOT/results/.gitignore"
+SUMMARY="$OUT/summary.txt"
+
+note() { echo "$*" | tee -a "$SUMMARY"; }
+
+# ---------------------------------------------------------------------------
+# environment
+
+{
+    date
+    hostname
+    echo "stage=$STAGE steps=$STEPS warmup=$WARMUP arch=$GPU_COMPUTE_CAPABILITY"
+    echo "--- commit"; git rev-parse HEAD; git status --short
+    echo "--- nvidia-smi"; nvidia-smi -L; nvidia-smi
+    echo "--- nvcc"; nvcc --version
+} > "$OUT/env.txt" 2>&1
+
+note "results: $OUT"
+note "commit:  $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+# ---------------------------------------------------------------------------
+# data
+
+DATA_FILES=(
+    gpt2_124M.bin
+    gpt2_124M_bf16.bin
+    gpt2_tokenizer.bin
+    dev/data/tinyshakespeare/tiny_shakespeare_train.bin
+    dev/data/tinyshakespeare/tiny_shakespeare_val.bin
+)
+
+missing_data() {
+    local f
+    for f in "${DATA_FILES[@]}"; do
+        # a failed download leaves an empty file or a short error page
+        if [ ! -f "$f" ] || [ "$(wc -c < "$f")" -lt 10000 ]; then
+            echo "$f"
+        fi
+    done
+}
+
+if [ "$STAGE" != kernel ] && [ -n "$(missing_data)" ]; then
+    echo "downloading starter pack..."
+    ./dev/download_starter_pack.sh
+    if [ -n "$(missing_data)" ]; then
+        echo "error: these files are still missing or truncated:" >&2
+        missing_data >&2
+        echo "if this node has no internet access, run ./dev/download_starter_pack.sh on the login node" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# end-to-end training
+
+median() {
+    sort -n | awk '{ a[NR] = $1 }
+        END {
+            if (NR == 0) print "n/a"
+            else if (NR % 2) print a[(NR + 1) / 2]
+            else printf "%.2f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2
+        }'
+}
+
+# values of one column of the "step ..." lines, after warmup
+# columns: 2 = loss, 5 = ms, 7 = tok/s
+step_column() {
+    awk -F'|' -v col="$2" -v warm="$WARMUP" '
+        /^step +[0-9]+\// {
+            split($1, head, /[ \/]+/)
+            if (head[2] + 0 < warm) next
+            v = $col
+            sub(/^ *(loss )?/, "", v)
+            print v + 0
+        }' "$1"
+}
+
+run_train() {
+    # name, make target, extra make args...
+    local name=$1 target=$2
+    shift 2
+    local log="$OUT/train_$name.txt"
+
+    echo "== train $name: building"
+    if ! make -B "$target" NO_MULTI_GPU=1 "$@" > "$OUT/build_train_$name.txt" 2>&1; then
+        note "train $name: BUILD FAILED (see build_train_$name.txt)"
+        return
+    fi
+    echo "== train $name: running $STEPS steps"
+    if ! "./$target" -x "$STEPS" -s 0 -v 1000000 > "$log" 2>&1; then
+        note "train $name: RUN FAILED (see train_$name.txt)"
+        return
+    fi
+    local ms toks loss
+    ms=$(step_column "$log" 5 | median)
+    toks=$(step_column "$log" 7 | median)
+    loss=$(step_column "$log" 2 | tail -n 1)
+    note "train $name: median ${ms} ms/step, ${toks} tok/s, last loss ${loss:-n/a}"
+    grep -E '^allocating' "$log" | sed 's/^/    /' >> "$SUMMARY"
+}
+
+if [ "$STAGE" = all ] || [ "$STAGE" = train ]; then
+    note ""
+    run_train bf16       train_gpt2cu     USE_CUDNN=0
+    run_train bf16_cudnn train_gpt2cu     USE_CUDNN=1
+    run_train fp32       train_gpt2fp32cu USE_CUDNN=0
+fi
+
+# ---------------------------------------------------------------------------
+# per-kernel profile
+
+run_profile() {
+    # name, USE_CUDNN value
+    local name=$1 cudnn=$2
+    local script="$OUT/profile_$name.py"
+    local log="$OUT/profile_$name.txt"
+
+    # profile_gpt2cu.py hard-codes USE_CUDNN=1 and may call sudo, so run a patched copy:
+    # force a rebuild with the requested setting and never ask for a sudo password
+    sed -e 's/\["make", "profile_gpt2cu"/["make", "-B", "profile_gpt2cu"/' \
+        -e "s/\"USE_CUDNN=1\"\])/\"USE_CUDNN=$cudnn\"])/" \
+        -e 's/options = subprocess.check_output(\["modprobe".*/options = "NVreg_RestrictProfilingToAdminUsers=0"/' \
+        profile_gpt2cu.py > "$script"
+    if ! grep -q "\"USE_CUDNN=$cudnn\"" "$script" || ! grep -q '"make", "-B"' "$script" ||
+       grep -q '"modprobe"' "$script"; then
+        note "profile $name: could not patch profile_gpt2cu.py"
+        return
+    fi
+
+    echo "== profile $name: ncu (this takes a while)"
+    rm -f profile.ncu-rep
+    if python3 "$script" > "$log" 2>&1; then
+        mv -f profile.ncu-rep "$OUT/profile_$name.ncu-rep"
+        note "profile $name: ok (profile_$name.txt)"
+        sed -n '/^Kernel type summaries:/,$p' "$log" >> "$SUMMARY"
+        return
+    fi
+    [ -f profile.ncu-rep ] && mv -f profile.ncu-rep "$OUT/profile_$name.ncu-rep"
+
+    if ! command -v nsys >/dev/null 2>&1; then
+        note "profile $name: ncu FAILED and nsys not found (see profile_$name.txt)"
+        return
+    fi
+    echo "== profile $name: ncu failed, trying nsys"
+    if make -B profile_gpt2cu NO_MULTI_GPU=1 USE_CUDNN="$cudnn" > "$OUT/build_profile_$name.txt" 2>&1 &&
+       nsys profile --stats=true -o "$OUT/nsys_$name" ./profile_gpt2cu > "$OUT/nsys_$name.txt" 2>&1; then
+        # nsys times cover one layer only, ncu's script is what scales them to 12
+        note "profile $name: ncu FAILED, nsys ok (nsys_$name.txt, 1 layer)"
+    else
+        note "profile $name: FAILED (see profile_$name.txt, nsys_$name.txt)"
+    fi
+}
+
+if [ "$STAGE" = all ] || [ "$STAGE" = profile ]; then
+    note ""
+    run_profile bf16 0
+    run_profile bf16_cudnn 1
+fi
+
+# ---------------------------------------------------------------------------
+# standalone attention forward
+
+if [ "$STAGE" = all ] || [ "$STAGE" = kernel ]; then
+    note ""
+    echo "== kernel: building dev/cuda/attention_forward"
+    if (cd dev/cuda && make -B attention_forward) > "$OUT/build_kernel.txt" 2>&1; then
+        # 2 = existing naive flash, 4 = fp32 cuBLAS + softmax, 5 = low precision variant of 4
+        for v in 2 4 5; do
+            echo "== kernel: version $v"
+            if (cd dev/cuda && ./attention_forward "$v") > "$OUT/kernel_v$v.txt" 2>&1; then
+                note "attention_forward version $v (B=8, T=1024):"
+            else
+                note "attention_forward version $v: FAILED (see kernel_v$v.txt)"
+            fi
+            grep -E '^block_size' "$OUT/kernel_v$v.txt" | sed 's/^/    /' >> "$SUMMARY"
+        done
+    else
+        note "kernel: BUILD FAILED (see build_kernel.txt)"
+    fi
+fi
+
+echo
+echo "================ summary ($SUMMARY)"
+cat "$SUMMARY"
