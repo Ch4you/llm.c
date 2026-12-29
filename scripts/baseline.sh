@@ -49,11 +49,20 @@ note() { echo "$*" | tee -a "$SUMMARY"; }
 # ---------------------------------------------------------------------------
 # environment
 
+# add cuBLAS etc. from the Python packages if the toolkit lacks them
+# (redirect, not a pipe: a pipe would lose the exported variables)
+. scripts/cuda_env.sh > "$OUT/cuda_env.txt" 2>&1
+cat "$OUT/cuda_env.txt"
+grep MISSING "$OUT/cuda_env.txt" >> "$SUMMARY"
+
 {
     date
     hostname
     echo "stage=$STAGE steps=$STEPS warmup=$WARMUP arch=$GPU_COMPUTE_CAPABILITY"
     echo "--- commit"; git rev-parse HEAD; git status --short
+    echo "CPATH=${CPATH:-}"
+    echo "LIBRARY_PATH=${LIBRARY_PATH:-}"
+    echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
     echo "--- nvidia-smi"; nvidia-smi -L; nvidia-smi
     echo "--- nvcc"; nvcc --version
 } > "$OUT/env.txt" 2>&1
