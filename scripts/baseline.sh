@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Measure GPT-2 124M training performance so changes can be compared against it.
 #
-#   ./scripts/baseline.sh [all|train|profile|kernel]
+#   ./scripts/baseline.sh [all|test|train|profile|kernel]
 #
+#   test     correctness tests test_gpt2cu and test_gpt2fp32cu ("overall okay: 1")
 #   train    end-to-end step time: BF16, BF16 + cuDNN, FP32
 #   profile  per-kernel breakdown with ncu (nsys if ncu fails): BF16, BF16 + cuDNN
-#   kernel   standalone attention forward benchmark, versions 2, 4, 5
+#   kernel   standalone benchmarks: attention forward/backward, matmul forward/backward
 #
 # Environment overrides:
 #   LABEL=baseline              name of the result directory prefix
-#   STEPS=100                   training steps per configuration
+#   STEPS=100                   training steps per BF16 configuration (FP32 runs one epoch)
 #   WARMUP=10                   steps dropped before taking the median
 #   GPU_COMPUTE_CAPABILITY=90   passed to both Makefiles
+#   OMP_NUM_THREADS             CPU reference in the kernel benchmarks, default all cores
 #
 # Results go to results/<LABEL>_<timestamp>/.
 
@@ -19,14 +21,15 @@ set -u -o pipefail
 
 STAGE=${1:-all}
 case "$STAGE" in
-    all|train|profile|kernel) ;;
-    *) echo "usage: $0 [all|train|profile|kernel]" >&2; exit 2 ;;
+    all|test|train|profile|kernel) ;;
+    *) echo "usage: $0 [all|test|train|profile|kernel]" >&2; exit 2 ;;
 esac
 
 LABEL=${LABEL:-baseline}
 STEPS=${STEPS:-100}
 WARMUP=${WARMUP:-10}
 export GPU_COMPUTE_CAPABILITY=${GPU_COMPUTE_CAPABILITY:-90}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-$(nproc 2>/dev/null || echo 8)}
 
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd)
@@ -64,6 +67,7 @@ note "commit:  $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 DATA_FILES=(
     gpt2_124M.bin
     gpt2_124M_bf16.bin
+    gpt2_124M_debug_state.bin
     gpt2_tokenizer.bin
     dev/data/tinyshakespeare/tiny_shakespeare_train.bin
     dev/data/tinyshakespeare/tiny_shakespeare_val.bin
@@ -91,59 +95,105 @@ if [ "$STAGE" != kernel ] && [ -n "$(missing_data)" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# correctness
+
+run_test() {
+    # name, make target
+    local name=$1 target=$2
+    local log="$OUT/test_$name.txt"
+
+    echo "== test $name: building"
+    if ! make -B "$target" NO_MULTI_GPU=1 USE_CUDNN=0 > "$OUT/build_test_$name.txt" 2>&1; then
+        note "test $name: BUILD FAILED (see build_test_$name.txt)"
+        return
+    fi
+    echo "== test $name: running"
+    "./$target" > "$log" 2>&1
+    if grep -q '^overall okay: 1' "$log"; then
+        note "test $name: PASS (overall okay: 1)"
+    else
+        note "test $name: FAILED (see test_$name.txt)"
+    fi
+}
+
+if [ "$STAGE" = all ] || [ "$STAGE" = test ]; then
+    note ""
+    run_test bf16 test_gpt2cu
+    run_test fp32 test_gpt2fp32cu
+fi
+
+# ---------------------------------------------------------------------------
 # end-to-end training
 
-median() {
+# median, min and max of the numbers on stdin
+spread() {
     sort -n | awk '{ a[NR] = $1 }
         END {
-            if (NR == 0) print "n/a"
-            else if (NR % 2) print a[(NR + 1) / 2]
-            else printf "%.2f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2
+            if (NR == 0) { print "n/a"; exit }
+            m = (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2
+            printf "%.2f (min %.2f, max %.2f, %d steps)\n", m, a[1], a[NR], NR
         }'
 }
 
-# values of one column of the "step ..." lines, after warmup
-# columns: 2 = loss, 5 = ms, 7 = tok/s
-step_column() {
-    awk -F'|' -v col="$2" -v warm="$WARMUP" '
-        /^step +[0-9]+\// {
-            split($1, head, /[ \/]+/)
+# print "loss ms tok/s" for every training step after warmup
+# the BF16 and FP32 trainers use different log formats
+step_values() {
+    awk -v warm="$WARMUP" '
+        # train_gpt2.cu: step    0/100 | loss 3.2 (..)| norm ..| lr ..| 12.3 ms | ..MFU | 4000 tok/s
+        /^step +[0-9]+\/[0-9]+ \|/ {
+            split($0, col, "|")
+            split(col[1], head, /[ \/]+/)
             if (head[2] + 0 < warm) next
-            v = $col
-            sub(/^ *(loss )?/, "", v)
-            print v + 0
+            sub(/^ *loss /, "", col[2])
+            print col[2] + 0, col[5] + 0, col[7] + 0
+        }
+        # train_gpt2_fp32.cu: step    1/73: train loss 3.2 (12.3 ms, 4000 tok/s), counted from 1
+        /^step +[0-9]+\/[0-9]+: train loss/ {
+            line = $0
+            sub(/^step +/, "", line)
+            if (line + 0 <= warm) next
+            match(line, /train loss [0-9.]+/); loss = substr(line, RSTART + 11, RLENGTH - 11)
+            match(line, /\([0-9.]+ ms/);       ms = substr(line, RSTART + 1, RLENGTH - 4)
+            match(line, /[0-9]+ tok\/s/);      toks = substr(line, RSTART, RLENGTH - 6)
+            print loss + 0, ms + 0, toks + 0
         }' "$1"
 }
 
 run_train() {
-    # name, make target, extra make args...
-    local name=$1 target=$2
-    shift 2
+    # name, make target, USE_CUDNN value, program arguments...
+    local name=$1 target=$2 cudnn=$3
+    shift 3
     local log="$OUT/train_$name.txt"
 
     echo "== train $name: building"
-    if ! make -B "$target" NO_MULTI_GPU=1 "$@" > "$OUT/build_train_$name.txt" 2>&1; then
+    if ! make -B "$target" NO_MULTI_GPU=1 USE_CUDNN="$cudnn" > "$OUT/build_train_$name.txt" 2>&1; then
         note "train $name: BUILD FAILED (see build_train_$name.txt)"
         return
     fi
-    echo "== train $name: running $STEPS steps"
-    if ! "./$target" -x "$STEPS" -s 0 -v 1000000 > "$log" 2>&1; then
+    echo "== train $name: running"
+    if ! "./$target" "$@" > "$log" 2>&1; then
         note "train $name: RUN FAILED (see train_$name.txt)"
         return
     fi
     local ms toks loss
-    ms=$(step_column "$log" 5 | median)
-    toks=$(step_column "$log" 7 | median)
-    loss=$(step_column "$log" 2 | tail -n 1)
-    note "train $name: median ${ms} ms/step, ${toks} tok/s, last loss ${loss:-n/a}"
-    grep -E '^allocating' "$log" | sed 's/^/    /' >> "$SUMMARY"
+    ms=$(step_values "$log" | awk '{ print $2 }' | spread)
+    toks=$(step_values "$log" | awk '{ print $3 }' | spread)
+    loss=$(step_values "$log" | awk '{ print $1 }' | tail -n 1)
+    note "train $name:"
+    note "    ms/step  median $ms"
+    note "    tok/s    median $toks"
+    note "    last loss ${loss:-n/a}"
+    grep -E '^allocat' "$log" | sed 's/^/    /' >> "$SUMMARY"
 }
 
 if [ "$STAGE" = all ] || [ "$STAGE" = train ]; then
     note ""
-    run_train bf16       train_gpt2cu     USE_CUDNN=0
-    run_train bf16_cudnn train_gpt2cu     USE_CUDNN=1
-    run_train fp32       train_gpt2fp32cu USE_CUDNN=0
+    # -s 0 turns sampling off and -x limits the number of steps
+    run_train bf16       train_gpt2cu 0 -x "$STEPS" -s 0 -v 1000000
+    run_train bf16_cudnn train_gpt2cu 1 -x "$STEPS" -s 0 -v 1000000
+    # the FP32 trainer has no -x (it runs one epoch) and divides by -s, so sampling
+    # is pushed out of the way and made one token long instead
+    run_train fp32       train_gpt2fp32cu 0 -v 1000000 -m 1 -s 1000000 -g 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -198,25 +248,36 @@ if [ "$STAGE" = all ] || [ "$STAGE" = profile ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# standalone attention forward
+# standalone kernel benchmarks
+# note: only attention_forward 5 uses the low precision type, the others are FP32.
+# BF16 matmul and attention backward times come from the profile stage.
+
+run_bench() {
+    # program, version, description
+    local prog=$1 v=$2 desc=$3
+    local log="$OUT/kernel_${prog}_v$v.txt"
+
+    echo "== kernel: $prog version $v"
+    if ! (cd dev/cuda && make -B "$prog") > "$OUT/build_kernel_$prog.txt" 2>&1; then
+        note "$prog: BUILD FAILED (see build_kernel_$prog.txt)"
+        return
+    fi
+    if (cd dev/cuda && "./$prog" "$v") > "$log" 2>&1; then
+        note "$prog version $v, $desc:"
+    else
+        note "$prog version $v: FAILED (see kernel_${prog}_v$v.txt)"
+    fi
+    grep -E '^((sqrt_)?block_size|time )' "$log" | sed 's/^/    /' >> "$SUMMARY"
+}
 
 if [ "$STAGE" = all ] || [ "$STAGE" = kernel ]; then
     note ""
-    echo "== kernel: building dev/cuda/attention_forward"
-    if (cd dev/cuda && make -B attention_forward) > "$OUT/build_kernel.txt" 2>&1; then
-        # 2 = existing naive flash, 4 = fp32 cuBLAS + softmax, 5 = low precision variant of 4
-        for v in 2 4 5; do
-            echo "== kernel: version $v"
-            if (cd dev/cuda && ./attention_forward "$v") > "$OUT/kernel_v$v.txt" 2>&1; then
-                note "attention_forward version $v (B=8, T=1024):"
-            else
-                note "attention_forward version $v: FAILED (see kernel_v$v.txt)"
-            fi
-            grep -E '^block_size' "$OUT/kernel_v$v.txt" | sed 's/^/    /' >> "$SUMMARY"
-        done
-    else
-        note "kernel: BUILD FAILED (see build_kernel.txt)"
-    fi
+    run_bench attention_forward  2 "existing naive flash attention, FP32, B=8 T=1024"
+    run_bench attention_forward  4 "cuBLAS + softmax, FP32, B=8 T=1024"
+    run_bench attention_forward  5 "cuBLAS + softmax, low precision, B=8 T=1024"
+    run_bench attention_backward 8 "current in-place softmax backward, FP32, B=4 T=1024"
+    run_bench matmul_forward     3 "cuBLASLt, FP32, B=32 T=1024"
+    run_bench matmul_backward    1 "FP32, B=8 T=1024"
 fi
 
 echo
