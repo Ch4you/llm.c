@@ -85,6 +85,17 @@ cuda_env_setup() {
         fi
     fi
 
+    # the cudnn-frontend headers call NVRTC but the Makefile only links -lcudnn.
+    # nvcc appends NVCC_APPEND_FLAGS to every command, so the Makefile stays untouched
+    if [ -n "$pip" ] && [ -f "$pip/cudnn/include/cudnn.h" ]; then
+        _has_lib nvrtc || _use_pip_libs "$pip/cuda_nvrtc/lib" nvrtc
+        case " ${NVCC_APPEND_FLAGS:-} " in
+            *" -lnvrtc "*) ;;
+            *) export NVCC_APPEND_FLAGS="${NVCC_APPEND_FLAGS:+$NVCC_APPEND_FLAGS }-lnvrtc"
+               echo "cuda_env: NVCC_APPEND_FLAGS=$NVCC_APPEND_FLAGS" ;;
+        esac
+    fi
+
     # NVML ships with the driver
     if ! _has_lib nvidia-ml; then
         d=$(ldconfig -p 2>/dev/null | awk '/libnvidia-ml\.so\.1/ { print $NF; exit }')
@@ -92,7 +103,7 @@ cuda_env_setup() {
     fi
 
     # libraries linked through $libs by an earlier run also need their directory at run time
-    for n in cublas cublasLt cudnn; do
+    for n in cublas cublasLt cudnn nvrtc; do
         [ -L "$libs/lib$n.so" ] || continue
         d=$(dirname "$(readlink "$libs/lib$n.so")")
         case ":${LD_LIBRARY_PATH:-}:" in

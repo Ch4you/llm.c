@@ -63,6 +63,7 @@ grep MISSING "$OUT/cuda_env.txt" >> "$SUMMARY"
     echo "CPATH=${CPATH:-}"
     echo "LIBRARY_PATH=${LIBRARY_PATH:-}"
     echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
+    echo "NVCC_APPEND_FLAGS=${NVCC_APPEND_FLAGS:-}"
     echo "--- nvidia-smi"; nvidia-smi -L; nvidia-smi
     echo "--- nvcc"; nvcc --version
 } > "$OUT/env.txt" 2>&1
