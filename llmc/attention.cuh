@@ -213,23 +213,28 @@ void attention_forward(floatX* out, floatX* qkvr, floatX* att,
     // each threads computes one output
     int total_threads = B * NH * T * HS;//(B, T, C)
     int num_blocks = CEIL_DIV(total_threads, block_size);
-    // 下一步的矩阵乘法要求每个头的Q是一个完整的矩阵，还有K也是，但是，inp来自于上一步，是按照token排的，qkv|qkv|qkv
+    // Chyou: The inp comes from the last transformer block, lines up in qkv|qkv|qkv, but we need qqq|kkk|vvv
     permute_kernel<<<num_blocks, block_size, 0, stream>>>(q, k, v, inp, B, T, NH, HS);
 
     floatX* preatt = inp; // reuse inp as scratch buffer
+    // Chyou: Compute Q*K^T
     matmul_cublaslt(preatt, k, q, nullptr, T, T, HS, stream, true, false, B * NH, T * HS, T * HS, T * T);
 
     // multiply all elements of preatt elementwise by scale
     float scale = 1.f / sqrtf(HS);
     int grid_size = CEIL_DIV(B * NH * T * WARP_SIZE, block_size);
+    // Chyou: Conduct softmax
     softmax_forward_kernel5<<<grid_size, block_size, 0, stream>>>(att, scale, preatt, B * NH, T);
 
     // new approach: first cuBLAS another batched matmul
     floatX* vaccum = inp;
+
+    // Chyou: compute the weighted sum of Value matrix using cuBLASLt
     // y = att @ v # (B, nh, T, T) @ (B, nh, T, hs) -> (B, nh, T, hs)
     matmul_cublaslt(vaccum, v, att, nullptr, HS, T, T, stream, false, false, B * NH, T * HS, T * T, T * HS);
 
     // now unpermute
+    // Chyou: The next step is projection to mix the attention heads, needs token1 h1|h2...hn|token2 h1...
     // y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
     num_blocks = CEIL_DIV(B * T * C, block_size);
     unpermute_kernel<<<num_blocks, block_size, 0, stream>>>(vaccum, out, B, T, NH, HS);
