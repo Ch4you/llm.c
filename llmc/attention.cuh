@@ -210,8 +210,10 @@ void attention_forward(floatX* out, floatX* qkvr, floatX* att,
     q = qkvr + 0 * B * T * C;
     k = qkvr + 1 * B * T * C;
     v = qkvr + 2 * B * T * C;
-    int total_threads = B * NH * T * HS;
+    // each threads computes one output
+    int total_threads = B * NH * T * HS;//(B, T, C)
     int num_blocks = CEIL_DIV(total_threads, block_size);
+    // 下一步的矩阵乘法要求每个头的Q是一个完整的矩阵，还有K也是，但是，inp来自于上一步，是按照token排的，qkv|qkv|qkv
     permute_kernel<<<num_blocks, block_size, 0, stream>>>(q, k, v, inp, B, T, NH, HS);
 
     floatX* preatt = inp; // reuse inp as scratch buffer
