@@ -1225,6 +1225,41 @@ void attention_forward_cudnn(floatX* out,  // output: (B, T, NH, HS)
 
 #endif // ENABLE_CUDNN
 
+__global__ void flash_attention_forward(float* out, const float* inp, int T, int C, int NH) {
+    int HS = C / NH; // head size
+    // Chyou: grid dim is (T/64, B, NH), block dim is 64
+    int t = blockIdx.x * blockDim.x + threadIdx.x; // which token in the sequence of a head
+    int b = blockIdx.y; // which sequence
+    int h = blockIdx.z; // which attention head
+
+    //  inp：  [ 序列0 全部 token ][ 序列1 全部 token ] ...     每条序列 T 个 token
+    //  token：[ q：C 个 ][ k：C 个 ][ v：C 个 ]
+
+    //  out：   [ 序列0 全部 token ][ 序列1 全部 token ] ...     每条 T 个 token
+    //  token： [ 头0：HS 个 ][ 头1：HS 个 ] ...                共 C 个数
+
+    // Chyou: Read Q, K, V for this thread
+    const float* q = inp + b*T*3*C + t*C*3 + h*HS;
+    const float* k = inp + b*T*3*C + t*C*3 + C + h*HS;
+    const float* v = inp + b*T*3*C + t*C*3 + 2*C + h*HS;
+    float* o = out + b*T*C + t*C + h*HS;
+
+    // test
+    for(int i=0; i<HS; i++) {
+        o[i] = v[i];
+    }
+
+
+}
+
+// attention forward launcher for flash attention kernel
+void attention_forward7(float* out, const float* inp, int B, int T, int C, int NH) {
+    
+    dim3 grid(T / 64, B, NH); // grid dim is (T/64, B, NH)
+    dim3 block_dim(64);  // 64 threads per block
+    flash_attention_forward<<<grid, block_dim>>>(out, inp, T, C, NH);
+    cudaCheck(cudaGetLastError());
+}
 // kernel version dispatch
 void attention_forward(int kernel_num,
                        float* out, float* stats, float* vaccum,
@@ -1254,6 +1289,9 @@ void attention_forward(int kernel_num,
             attention_forward5(out, (floatX*)vaccum, (floatX*)qkvr,
                                (floatX*)preatt, (floatX*)att,
                                inp, B, T, C, NH, block_size, true);
+            break;
+        case 7:
+            attention_forward7(out, inp, B, T, C, NH);
             break;
         #ifdef ENABLE_CUDNN
         case 10:
